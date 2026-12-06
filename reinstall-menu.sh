@@ -17,6 +17,7 @@
 #    RS=/path/to/reinstall.sh sh reinstall-menu.sh 复用已有的脚本副本
 # ============================================================
 
+MENU_VER=2026.12.06
 RS=${RS:-/root/reinstall.sh}
 DRYRUN=${MENU_DRYRUN:-0}
 SELF=$(basename "$0")
@@ -412,7 +413,9 @@ main() {
         exit 1
     fi
 
-    printf '\n%s  reinstall-menu.sh · 系统重装向导%s\n' "$C_B" "$C_N"
+    printf '\n%s  reinstall-menu.sh v%s · 系统重装向导%s\n' "$C_B" "$MENU_VER" "$C_N"
+    printf '  %s下载源：%s%s\n' "$C_D" \
+        "$(printf '%s' "${MENU_SRC:-github}" | tr 'A-Z' 'a-z')" "$C_N"
     dl_reinstall
     show_env
     main_menu
