@@ -10,16 +10,19 @@
 #    4. 执行前强制输入 yes，杜绝回车误操作清盘
 #    5. 执行前确认 IP / 掩码 / 网关，填错会导致重装后失联
 # ------------------------------------------------------------
+#  流程：下载脚本 → 环境预检 → 【网络配置确认（必经，错了可改）】 → 菜单 → 清盘确认
+#       网络属于基础项，不确认就不放行到重装菜单
+# ------------------------------------------------------------
 #  用法：
 #    sh reinstall-menu.sh                          进入菜单
-#    sh reinstall-menu.sh debian 13 --password x   直接透传给 reinstall.sh
+#    sh reinstall-menu.sh debian 13 --password x   直接透传给 reinstall.sh（同样先确认网络）
 #    MENU_DRYRUN=1 sh reinstall-menu.sh            只打印命令不执行（先验证）
 #    MENU_SRC=cn sh reinstall-menu.sh              国内镜像优先
-#    MENU_NO_NETCHECK=1 sh reinstall-menu.sh       跳过网络配置确认
+#    MENU_NO_NETCHECK=1 sh reinstall-menu.sh       跳过网络配置确认（不推荐）
 #    RS=/path/to/reinstall.sh sh reinstall-menu.sh 复用已有的脚本副本
 # ============================================================
 
-MENU_VER=2026.12.06.2
+MENU_VER=2026.12.06.3
 RS=${RS:-/root/reinstall.sh}
 DRYRUN=${MENU_DRYRUN:-0}
 SELF=$(basename "$0")
@@ -184,14 +187,15 @@ net_show() {
 
 # 让用户确认，错了可以逐项改
 confirm_net() {
-    [ "${MENU_NO_NETCHECK:-0}" = 1 ] && return 0
     net_info
+    [ "${MENU_NO_NETCHECK:-0}" = 1 ] && return 0
 
     printf '\n%s──────────────── 网络配置确认 ────────────────%s\n' "$C_B" "$C_N"
     net_show
     printf '%s─────────────────────────────────────────────%s\n' "$C_B" "$C_N"
     printf '%s  reinstall.sh 没有 --ip / --gateway 之类的开关，它只读当前系统的实时状态。%s\n' "$C_D" "$C_N"
     printf '%s  所以这里的值必须正确，否则重装后机器直接失联（只能走服务商 VNC 救援）。%s\n' "$C_D" "$C_N"
+    printf '%s  确认通过后才会进入重装菜单。%s\n' "$C_D" "$C_N"
 
     printf '\n  是否正确？[回车 = 正确，继续]  [e = 修改]  > '
     read -r _a || exit 0
@@ -265,7 +269,7 @@ net_edit() {
 
     NET_OIP=$_oip; NET_OPREFIX=$_opre
     NET_APPLY=1
-    printf '  已记录，将在执行 reinstall.sh 之前应用。\n'
+    printf '  已记录，立刻应用到当前系统。\n'
 }
 
 # 真正把改动落到内核，让 reinstall.sh 的自动探测读到正确值
@@ -489,9 +493,9 @@ show_cmd() {
 }
 
 confirm_and_run() {
-    confirm_net
-
     printf '\n%s──────────────── 即将执行 ────────────────%s\n' "$C_B" "$C_N"
+    printf '  网络：%s/%s  网关 %s  （启动时已确认）\n' \
+        "${NET_IP:-未检测到}" "${NET_PREFIX:-?}" "${NET_GW:-未检测到}"
     show_cmd "$@"
     printf '%s─────────────────────────────────────────%s\n' "$C_B" "$C_N"
     printf '\n%s  警告：目标磁盘的全部数据将被清空，无法撤销。%s\n' "$C_R" "$C_N"
@@ -504,7 +508,6 @@ confirm_and_run() {
         printf '\n  %s[DRYRUN] 到此为止，未真正执行。%s\n' "$C_Y" "$C_N"
         exit 0
     fi
-    apply_net
     exec sh "$RS" "$@"
 }
 
@@ -581,9 +584,9 @@ EOF
     read -r line || exit 0
     [ -z "$line" ] && return 1
 
-    confirm_net
-
     printf '\n%s──────────────── 即将执行 ────────────────%s\n' "$C_B" "$C_N"
+    printf '  网络：%s/%s  网关 %s  （启动时已确认）\n' \
+        "${NET_IP:-未检测到}" "${NET_PREFIX:-?}" "${NET_GW:-未检测到}"
     printf '%s  sh %s %s%s\n' "$C_D" "$RS" "$line" "$C_N"
     printf '%s─────────────────────────────────────────%s\n' "$C_B" "$C_N"
     printf '\n%s  确认请输入 yes > %s' "$C_R" "$C_N"
@@ -594,7 +597,6 @@ EOF
         printf '\n  %s[DRYRUN] 未真正执行。%s\n' "$C_Y" "$C_N"
         exit 0
     fi
-    apply_net
     set -f
     eval "set -- $line"
     exec sh "$RS" "$@"
@@ -713,6 +715,11 @@ main() {
         "$(printf '%s' "${MENU_SRC:-github}" | tr 'A-Z' 'a-z')" "$C_N"
     dl_reinstall
     show_env
+
+    # 网络是基础项：先确认（必要时应用修改），通过后才允许进入重装菜单
+    confirm_net
+    apply_net
+
     main_menu
 }
 
