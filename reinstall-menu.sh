@@ -8,16 +8,18 @@
 #    2. 只包装"高频路径"，原版的上千个参数原样保留，随时可透传
 #    3. TLS 正常校验，不使用 -k
 #    4. 执行前强制输入 yes，杜绝回车误操作清盘
+#    5. 执行前确认 IP / 掩码 / 网关，填错会导致重装后失联
 # ------------------------------------------------------------
 #  用法：
 #    sh reinstall-menu.sh                          进入菜单
 #    sh reinstall-menu.sh debian 13 --password x   直接透传给 reinstall.sh
 #    MENU_DRYRUN=1 sh reinstall-menu.sh            只打印命令不执行（先验证）
-#    MENU_SRC=cn sh reinstall-menu.sh              改用国内镜像下载 reinstall.sh
+#    MENU_SRC=cn sh reinstall-menu.sh              国内镜像优先
+#    MENU_NO_NETCHECK=1 sh reinstall-menu.sh       跳过网络配置确认
 #    RS=/path/to/reinstall.sh sh reinstall-menu.sh 复用已有的脚本副本
 # ============================================================
 
-MENU_VER=2026.12.06
+MENU_VER=2026.12.06.2
 RS=${RS:-/root/reinstall.sh}
 DRYRUN=${MENU_DRYRUN:-0}
 SELF=$(basename "$0")
@@ -42,52 +44,331 @@ need_root() {
     [ "$(id -u)" = 0 ] || die "必须用 root 运行：sudo sh $SELF"
 }
 
-# ---------- 下载 reinstall.sh（多源回退） ----------
-# MENU_SRC=github  只用 GitHub 系（raw / ghproxy / jsDelivr），默认，GitHub 直连优先
-# MENU_SRC=cn      国内镜像优先（cnb.cool / fastly），适合大陆机器
-# 无论哪种，失败都会自动回退到另一组
+# ---------- curl 退出码翻译 ----------
+curl_reason() {
+    case "$1" in
+        0)  printf '完成' ;;
+        6)  printf 'DNS 解析失败' ;;
+        7)  printf '连接被拒绝' ;;
+        22) printf 'HTTP 错误（可能是 404）' ;;
+        28) printf '超时' ;;
+        35) printf 'TLS 握手失败' ;;
+        56) printf '连接被重置' ;;
+        *)  printf '错误码 %s' "$1" ;;
+    esac
+}
+
+# ============================================================
+#  网络信息 / 掩码换算
+# ============================================================
+
+# 前缀长度 → 点分掩码，纯 sh 实现，不依赖 ipcalc
+prefix2mask() {
+    _p=$1; _m=''; _i=0; _o=0
+    while [ "$_i" -lt 32 ]; do
+        if [ "$_i" -lt "$_p" ]; then _b=1; else _b=0; fi
+        _o=$((_o * 2 + _b))
+        _i=$((_i + 1))
+        if [ $((_i % 8)) -eq 0 ]; then
+            if [ -z "$_m" ]; then _m="$_o"; else _m="$_m.$_o"; fi
+            _o=0
+        fi
+    done
+    printf '%s' "$_m"
+}
+
+# 点分掩码 或 前缀数字 → 前缀长度；非法返回 1
+mask2prefix() {
+    _m=$1
+    case "$_m" in
+        *.*) ;;
+        '')
+            return 1 ;;
+        *[!0-9]*)
+            return 1 ;;
+        *)
+            if [ "$_m" -ge 1 ] && [ "$_m" -le 32 ]; then
+                printf '%s' "$_m"; return 0
+            fi
+            return 1 ;;
+    esac
+
+    _p=0; _cnt=0
+    _oldifs=$IFS; IFS=.
+    for _o in $_m; do
+        case "$_o" in
+            '') IFS=$_oldifs; return 1 ;;
+            0)   _b=0 ;;
+            128) _b=1 ;;
+            192) _b=2 ;;
+            224) _b=3 ;;
+            240) _b=4 ;;
+            248) _b=5 ;;
+            252) _b=6 ;;
+            254) _b=7 ;;
+            255) _b=8 ;;
+            *)   IFS=$_oldifs; return 1 ;;
+        esac
+        _p=$((_p + _b))
+        _cnt=$((_cnt + 1))
+    done
+    IFS=$_oldifs
+    [ "$_cnt" = 4 ] || return 1
+    printf '%s' "$_p"
+}
+
+# 校验 IPv4 点分格式
+valid_ip4() {
+    case "$1" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    _cnt=0
+    _oldifs=$IFS; IFS=.
+    for _o in $1; do
+        case "$_o" in
+            ''|*[!0-9]*) IFS=$_oldifs; return 1 ;;
+        esac
+        if [ "$_o" -lt 0 ] || [ "$_o" -gt 255 ]; then
+            IFS=$_oldifs; return 1
+        fi
+        _cnt=$((_cnt + 1))
+    done
+    IFS=$_oldifs
+    [ "$_cnt" = 4 ]
+}
+
+# 从当前系统实时状态读取 IP / 前缀 / 掩码 / 网关 / 网卡
+net_info() {
+    NET_IP=''; NET_PREFIX=''; NET_MASK=''; NET_GW=''; NET_DEV=''
+    have ip || return 0
+
+    _routes=$(ip -4 route show default 2>/dev/null)
+    NET_DEV=$(printf '%s\n' "$_routes" |
+        awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' | head -1)
+    NET_GW=$(printf '%s\n' "$_routes" |
+        awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' | head -1)
+
+    _addr=''
+    if [ -n "$NET_DEV" ]; then
+        _addr=$(ip -4 -o addr show scope global dev "$NET_DEV" 2>/dev/null |
+            grep -v temporary | awk '{print $4}' | head -1)
+    fi
+    if [ -z "$_addr" ]; then
+        _addr=$(ip -4 -o addr show scope global 2>/dev/null |
+            grep -v temporary | awk '{print $4}' | head -1)
+    fi
+
+    case "$_addr" in
+        */*)
+            NET_IP=${_addr%%/*}
+            NET_PREFIX=${_addr#*/} ;;
+        *)
+            NET_IP=$_addr ;;
+    esac
+
+    if [ -n "$NET_PREFIX" ]; then
+        NET_MASK=$(prefix2mask "$NET_PREFIX")
+    fi
+}
+
+net_show() {
+    printf '  IP 地址   : %s\n' "${NET_IP:-未检测到}"
+    if [ -n "$NET_MASK" ]; then
+        printf '  子网掩码  : %s  （/%s）\n' "$NET_MASK" "$NET_PREFIX"
+    else
+        printf '  子网掩码  : 未检测到\n'
+    fi
+    printf '  默认网关  : %s\n' "${NET_GW:-未检测到}"
+    printf '  网卡      : %s\n' "${NET_DEV:-未检测到}"
+}
+
+# 让用户确认，错了可以逐项改
+confirm_net() {
+    [ "${MENU_NO_NETCHECK:-0}" = 1 ] && return 0
+    net_info
+
+    printf '\n%s──────────────── 网络配置确认 ────────────────%s\n' "$C_B" "$C_N"
+    net_show
+    printf '%s─────────────────────────────────────────────%s\n' "$C_B" "$C_N"
+    printf '%s  reinstall.sh 没有 --ip / --gateway 之类的开关，它只读当前系统的实时状态。%s\n' "$C_D" "$C_N"
+    printf '%s  所以这里的值必须正确，否则重装后机器直接失联（只能走服务商 VNC 救援）。%s\n' "$C_D" "$C_N"
+
+    printf '\n  是否正确？[回车 = 正确，继续]  [e = 修改]  > '
+    read -r _a || exit 0
+    case "$_a" in
+        e|E|edit|修改|m|M) net_edit ;;
+        *) printf '  已确认。\n' ;;
+    esac
+}
+
+net_edit() {
+    NET_APPLY=0
+    _oip=$NET_IP; _opre=$NET_PREFIX; _ogw=$NET_GW
+
+    printf '\n  逐项修改，直接回车保持当前值。\n'
+
+    printf '  IP 地址    [%s] > ' "${NET_IP:-未检测到}"
+    read -r _v || exit 0
+    if [ -n "$_v" ]; then
+        valid_ip4 "$_v" || die "IP 格式不对：$_v"
+        NET_IP=$_v
+    fi
+
+    printf '  子网掩码   [%s /%s]  （可填 24 或 255.255.255.0）> ' \
+        "${NET_MASK:-未检测到}" "${NET_PREFIX:-?}"
+    read -r _v || exit 0
+    if [ -n "$_v" ]; then
+        # 注意：变量后紧跟全角字符必须用 ${} 包住，
+        # 否则 dash/bash 在 UTF-8 下会把全角字符的首字节吃进变量名
+        _p=$(mask2prefix "$_v") || die "掩码格式不对：${_v}（可填 24，或 255.255.255.0）"
+        NET_PREFIX=$_p
+        NET_MASK=$(prefix2mask "$_p")
+    fi
+
+    printf '  默认网关   [%s] > ' "${NET_GW:-未检测到}"
+    read -r _v || exit 0
+    if [ -n "$_v" ]; then
+        valid_ip4 "$_v" || die "网关格式不对：$_v"
+        NET_GW=$_v
+    fi
+
+    # 一致性检查：网关通常和 IP 在同一网段，不同网段时提醒但不阻断
+    if [ -n "$NET_IP" ] && [ -n "$NET_GW" ] && [ -n "$NET_PREFIX" ]; then
+        _o1=${NET_IP%%.*}; _o2=${NET_GW%%.*}
+        if [ "$_o1" != "$_o2" ] && [ "$NET_PREFIX" -ge 24 ] 2>/dev/null; then
+            warn "IP $_o1.* 和网关 $_o2.* 不在同一 /$NET_PREFIX 网段，确认这是服务商给的真实配置？"
+        fi
+    fi
+
+    printf '\n  修改后：\n'
+    net_show
+
+    if [ "$NET_IP" = "$_oip" ] && [ "$NET_PREFIX" = "$_opre" ] && [ "$NET_GW" = "$_ogw" ]; then
+        printf '\n  与原值相同，无需应用。\n'
+        return 0
+    fi
+
+    printf '\n%s  要让 reinstall.sh 读到新值，必须先把这些配置应用到当前系统的 %s 上。%s\n' \
+        "$C_Y" "${NET_DEV:-默认网卡}" "$C_N"
+    if [ "$NET_IP" != "$_oip" ]; then
+        printf '%s  注意：IP 变了，应用的一瞬间你的 SSH 会断开（重装流程仍会继续）。%s\n' "$C_R" "$C_N"
+        printf '%s  如果新 IP 填错，reinstall.sh 下载安装包会失败，机器需要走 VNC 救。%s\n' "$C_R" "$C_N"
+    fi
+    printf '\n  继续请输入 apply（其他任意输入 = 放弃修改）> '
+    read -r _ok || exit 0
+    if [ "$_ok" != apply ]; then
+        printf '  已放弃修改，恢复原值。\n'
+        NET_IP=$_oip; NET_PREFIX=$_opre; NET_GW=$_ogw
+        NET_MASK=$(prefix2mask "$NET_PREFIX")
+        return 1
+    fi
+
+    NET_OIP=$_oip; NET_OPREFIX=$_opre
+    NET_APPLY=1
+    printf '  已记录，将在执行 reinstall.sh 之前应用。\n'
+}
+
+# 真正把改动落到内核，让 reinstall.sh 的自动探测读到正确值
+apply_net() {
+    [ "${NET_APPLY:-0}" = 1 ] || return 0
+    [ -n "$NET_DEV" ] || { warn "未找到默认网卡，未应用网络修改"; return 0; }
+
+    printf '\n  正在把网络配置写入 %s ...\n' "$NET_DEV"
+
+    if [ -n "$NET_IP" ]; then
+        ip addr add "$NET_IP/${NET_PREFIX:-32}" dev "$NET_DEV" 2>/dev/null
+    fi
+    if [ -n "$NET_GW" ]; then
+        ip route replace default via "$NET_GW" dev "$NET_DEV" 2>/dev/null ||
+            ip route replace default via "$NET_GW" 2>/dev/null
+    fi
+    if [ -n "$NET_OIP" ] && [ "$NET_OIP" != "$NET_IP" ]; then
+        ip addr del "$NET_OIP/${NET_OPREFIX:-32}" dev "$NET_DEV" 2>/dev/null
+    fi
+
+    _now=$(ip -4 route show default 2>/dev/null |
+        awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}' | head -1)
+    printf '  复核：当前默认网关 = %s\n' "${_now:-未知}"
+    if [ -n "$NET_GW" ] && [ "$_now" != "$NET_GW" ]; then
+        die "网关没能切换成 ${NET_GW}，已中止（避免 reinstall.sh 读到错误配置后装出一个上不了网的系统）"
+    fi
+    printf '  已应用。\n'
+}
+
+# ============================================================
+#  下载 reinstall.sh
+# ============================================================
+# 默认顺序：GitHub raw → 腾讯 cnb.cool → jsDelivr → fastly → ghproxy
+# GitHub 一旦超时（curl 28）立刻换腾讯，不在一个源上干等
+# MENU_SRC=cn 则把腾讯提到最前
 dl_reinstall() {
     if [ -s "$RS" ] && grep -q 'SCRIPT_VERSION' "$RS" 2>/dev/null; then
-        msg "复用已存在的 $RS（要重新下载请删除它，或选菜单 13）"
+        msg "复用已存在的 ${RS}（要重新下载请删除它，或选菜单 13）"
         return 0
     fi
 
     have curl || have wget || die "需要 curl 或 wget，请先安装"
 
+    # 格式：标签|URL，标签里不能有空格（靠空格分词）
     srcs_github='
-https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
-https://ghproxy.net/https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
-https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+github|https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
+腾讯cnb|https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
+jsdelivr|https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+fastly|https://fastly.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+ghproxy|https://ghproxy.net/https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
 '
     srcs_cn='
-https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
-https://fastly.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+腾讯cnb|https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
+fastly|https://fastly.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+jsdelivr|https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+github|https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
+ghproxy|https://ghproxy.net/https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
 '
 
     case "$(printf '%s' "${MENU_SRC:-github}" | tr 'A-Z' 'a-z')" in
-        cn) srcs="$srcs_cn $srcs_github" ;;
-        *)  srcs="$srcs_github $srcs_cn" ;;
+        cn) srcs="$srcs_cn" ;;
+        *)  srcs="$srcs_github" ;;
     esac
 
-    printf '  正在获取 reinstall.sh ...\n'
-    for u in $srcs; do
+    _total=0
+    for _e in $srcs; do _total=$((_total + 1)); done
+
+    printf '  正在获取 reinstall.sh ...（%s 个源，失败/超时自动切换）\n' "$_total"
+
+    _i=0
+    for _e in $srcs; do
+        _i=$((_i + 1))
+        _label=${_e%%|*}
+        _url=${_e#*|}
+        [ -n "$_url" ] || continue
+
         rm -f "$RS.part"
+        printf '  [%d/%d] %-12s ' "$_i" "$_total" "$_label"
+
         if have curl; then
-            curl -fsSL --connect-timeout 6 -m 60 -o "$RS.part" "$u" 2>/dev/null
+            curl -fsSL --connect-timeout 6 -m 45 -o "$RS.part" "$_url" 2>/dev/null
+            _rc=$?
         else
-            wget -q -T 20 -O "$RS.part" "$u" 2>/dev/null
+            wget -q -T 20 -t 1 -O "$RS.part" "$_url" 2>/dev/null
+            _rc=$?
         fi
+
         if [ -s "$RS.part" ] && grep -q 'SCRIPT_VERSION' "$RS.part" 2>/dev/null; then
             mv -f "$RS.part" "$RS"
             chmod +x "$RS"
-            msg "下载成功"
-            printf '    来源：%s\n' "$u"
-            printf '    大小：%s 字节\n' "$(wc -c <"$RS" | tr -d ' ')"
+            printf '%s成功%s  %s 字节\n' "$C_G" "$C_N" "$(wc -c <"$RS" | tr -d ' ')"
+            printf '         来源：%s\n' "$_url"
             return 0
         fi
         rm -f "$RS.part"
-        printf '    %s失败%s %s\n' "$C_D" "$C_N" "$u"
+
+        if have curl; then
+            printf '%s失败%s  %s → 切换下一个\n' "$C_Y" "$C_N" "$(curl_reason "$_rc")"
+        else
+            printf '%s失败%s  wget 退出码 %s → 切换下一个\n' "$C_Y" "$C_N" "$_rc"
+        fi
     done
+
     die "所有源都下载失败。可手动下载 reinstall.sh 放到 $RS 后重跑"
 }
 
@@ -109,8 +390,7 @@ show_env() {
         [ "$v" = none ] || virt=$v
     fi
 
-    ipv4=$(ip -4 route get 1.1.1.1 2>/dev/null |
-        awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' | head -1)
+    net_info
 
     printf '\n%s──────────────── 环境预检 ────────────────%s\n' "$C_B" "$C_N"
     printf '  当前系统  : %s\n' "$osname"
@@ -118,7 +398,14 @@ show_env() {
     printf '  内存      : %s MB\n' "$mem"
     printf '  引导方式  : %s\n' "$boot"
     printf '  虚拟化    : %s\n' "$virt"
-    printf '  IPv4      : %s\n' "${ipv4:-未检测到}"
+    printf '  IPv4      : %s\n' "${NET_IP:-未检测到}"
+    if [ -n "$NET_MASK" ]; then
+        printf '  子网掩码  : %s  （/%s）\n' "$NET_MASK" "$NET_PREFIX"
+    else
+        printf '  子网掩码  : 未检测到\n'
+    fi
+    printf '  默认网关  : %s\n' "${NET_GW:-未检测到}"
+    printf '  网卡      : %s\n' "${NET_DEV:-未检测到}"
     printf '  磁盘      :\n'
     if have lsblk; then
         lsblk -dno NAME,SIZE,MODEL 2>/dev/null | grep -v loop |
@@ -202,6 +489,8 @@ show_cmd() {
 }
 
 confirm_and_run() {
+    confirm_net
+
     printf '\n%s──────────────── 即将执行 ────────────────%s\n' "$C_B" "$C_N"
     show_cmd "$@"
     printf '%s─────────────────────────────────────────%s\n' "$C_B" "$C_N"
@@ -215,6 +504,7 @@ confirm_and_run() {
         printf '\n  %s[DRYRUN] 到此为止，未真正执行。%s\n' "$C_Y" "$C_N"
         exit 0
     fi
+    apply_net
     exec sh "$RS" "$@"
 }
 
@@ -291,6 +581,8 @@ EOF
     read -r line || exit 0
     [ -z "$line" ] && return 1
 
+    confirm_net
+
     printf '\n%s──────────────── 即将执行 ────────────────%s\n' "$C_B" "$C_N"
     printf '%s  sh %s %s%s\n' "$C_D" "$RS" "$line" "$C_N"
     printf '%s─────────────────────────────────────────%s\n' "$C_B" "$C_N"
@@ -302,6 +594,7 @@ EOF
         printf '\n  %s[DRYRUN] 未真正执行。%s\n' "$C_Y" "$C_N"
         exit 0
     fi
+    apply_net
     set -f
     eval "set -- $line"
     exec sh "$RS" "$@"
@@ -399,6 +692,8 @@ main() {
             show_cmd "$@"
             exit 0
         fi
+        confirm_net
+        apply_net
         exec sh "$RS" "$@"
     fi
 
@@ -414,7 +709,7 @@ main() {
     fi
 
     printf '\n%s  reinstall-menu.sh v%s · 系统重装向导%s\n' "$C_B" "$MENU_VER" "$C_N"
-    printf '  %s下载源：%s%s\n' "$C_D" \
+    printf '  %s下载源顺序：%s%s\n' "$C_D" \
         "$(printf '%s' "${MENU_SRC:-github}" | tr 'A-Z' 'a-z')" "$C_N"
     dl_reinstall
     show_env
