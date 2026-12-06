@@ -13,6 +13,7 @@
 #    sh reinstall-menu.sh                          进入菜单
 #    sh reinstall-menu.sh debian 13 --password x   直接透传给 reinstall.sh
 #    MENU_DRYRUN=1 sh reinstall-menu.sh            只打印命令不执行（先验证）
+#    MENU_SRC=cn sh reinstall-menu.sh              改用国内镜像下载 reinstall.sh
 #    RS=/path/to/reinstall.sh sh reinstall-menu.sh 复用已有的脚本副本
 # ============================================================
 
@@ -40,40 +41,53 @@ need_root() {
     [ "$(id -u)" = 0 ] || die "必须用 root 运行：sudo sh $SELF"
 }
 
-# ---------- 下载 reinstall.sh（多源自动回退，国内优先） ----------
+# ---------- 下载 reinstall.sh（多源回退） ----------
+# MENU_SRC=github  只用 GitHub 系（raw / ghproxy / jsDelivr），默认，GitHub 直连优先
+# MENU_SRC=cn      国内镜像优先（cnb.cool / fastly），适合大陆机器
+# 无论哪种，失败都会自动回退到另一组
 dl_reinstall() {
     if [ -s "$RS" ] && grep -q 'SCRIPT_VERSION' "$RS" 2>/dev/null; then
-        msg "复用已存在的 $RS"
+        msg "复用已存在的 $RS（要重新下载请删除它，或选菜单 13）"
         return 0
     fi
 
     have curl || have wget || die "需要 curl 或 wget，请先安装"
 
-    srcs='
-https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
-https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
-https://fastly.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+    srcs_github='
 https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
 https://ghproxy.net/https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh
+https://cdn.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
 '
+    srcs_cn='
+https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh
+https://fastly.jsdelivr.net/gh/bin456789/reinstall@main/reinstall.sh
+'
+
+    case "$(printf '%s' "${MENU_SRC:-github}" | tr 'A-Z' 'a-z')" in
+        cn) srcs="$srcs_cn $srcs_github" ;;
+        *)  srcs="$srcs_github $srcs_cn" ;;
+    esac
+
     printf '  正在获取 reinstall.sh ...\n'
     for u in $srcs; do
         rm -f "$RS.part"
         if have curl; then
-            curl -fsSL --connect-timeout 8 -m 90 -o "$RS.part" "$u" 2>/dev/null
+            curl -fsSL --connect-timeout 6 -m 60 -o "$RS.part" "$u" 2>/dev/null
         else
-            wget -q -T 25 -O "$RS.part" "$u" 2>/dev/null
+            wget -q -T 20 -O "$RS.part" "$u" 2>/dev/null
         fi
         if [ -s "$RS.part" ] && grep -q 'SCRIPT_VERSION' "$RS.part" 2>/dev/null; then
             mv -f "$RS.part" "$RS"
             chmod +x "$RS"
-            msg "下载成功（$u）"
+            msg "下载成功"
+            printf '    来源：%s\n' "$u"
+            printf '    大小：%s 字节\n' "$(wc -c <"$RS" | tr -d ' ')"
             return 0
         fi
         rm -f "$RS.part"
         printf '    %s失败%s %s\n' "$C_D" "$C_N" "$u"
     done
-    die "所有源都下载失败，请手动下载 reinstall.sh 后用 RS=/path/to/reinstall.sh 指定"
+    die "所有源都下载失败。可手动下载 reinstall.sh 放到 $RS 后重跑"
 }
 
 # ---------- 环境预检 ----------
