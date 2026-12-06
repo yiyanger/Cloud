@@ -22,7 +22,7 @@
 #    RS=/path/to/reinstall.sh sh reinstall-menu.sh 复用已有的脚本副本
 # ============================================================
 
-MENU_VER=2026.12.06.3
+MENU_VER=2026.12.06.4
 RS=${RS:-/root/reinstall.sh}
 DRYRUN=${MENU_DRYRUN:-0}
 SELF=$(basename "$0")
@@ -193,9 +193,6 @@ confirm_net() {
     printf '\n%s──────────────── 网络配置确认 ────────────────%s\n' "$C_B" "$C_N"
     net_show
     printf '%s─────────────────────────────────────────────%s\n' "$C_B" "$C_N"
-    printf '%s  reinstall.sh 没有 --ip / --gateway 之类的开关，它只读当前系统的实时状态。%s\n' "$C_D" "$C_N"
-    printf '%s  所以这里的值必须正确，否则重装后机器直接失联（只能走服务商 VNC 救援）。%s\n' "$C_D" "$C_N"
-    printf '%s  确认通过后才会进入重装菜单。%s\n' "$C_D" "$C_N"
 
     printf '\n  是否正确？[回车 = 正确，继续]  [e = 修改]  > '
     read -r _a || exit 0
@@ -394,22 +391,12 @@ show_env() {
         [ "$v" = none ] || virt=$v
     fi
 
-    net_info
-
     printf '\n%s──────────────── 环境预检 ────────────────%s\n' "$C_B" "$C_N"
     printf '  当前系统  : %s\n' "$osname"
     printf '  CPU 架构  : %s\n' "$arch"
     printf '  内存      : %s MB\n' "$mem"
     printf '  引导方式  : %s\n' "$boot"
     printf '  虚拟化    : %s\n' "$virt"
-    printf '  IPv4      : %s\n' "${NET_IP:-未检测到}"
-    if [ -n "$NET_MASK" ]; then
-        printf '  子网掩码  : %s  （/%s）\n' "$NET_MASK" "$NET_PREFIX"
-    else
-        printf '  子网掩码  : 未检测到\n'
-    fi
-    printf '  默认网关  : %s\n' "${NET_GW:-未检测到}"
-    printf '  网卡      : %s\n' "${NET_DEV:-未检测到}"
     printf '  磁盘      :\n'
     if have lsblk; then
         lsblk -dno NAME,SIZE,MODEL 2>/dev/null | grep -v loop |
